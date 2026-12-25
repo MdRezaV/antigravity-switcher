@@ -1,0 +1,32 @@
+[package]
+name = "antigravity-switcher"
+version = "0.1.0"
+description = "Local profile switcher for Google Antigravity"
+edition = "2021"
+default-run = "antigravity-switcher"
+
+[lib]
+name = "antigravity_switcher_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2.10", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2.6"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs = "6"
+sha2 = "0.10"
+anyhow = "1"
+tokio = { version = "1", features = ["time", "rt-multi-thread", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

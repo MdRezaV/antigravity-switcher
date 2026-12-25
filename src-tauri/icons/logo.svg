@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="#0F766E"/>
+  <rect x="44" y="44" width="424" height="424" rx="92" fill="none" stroke="#5EEAD4" stroke-opacity="0.24" stroke-width="6"/>
+  <!-- Antigravity upward delta -->
+  <path d="M256 108 L368 272 L322 272 L256 174 L190 272 L144 272 Z" fill="#F0FDFA"/>
+  <!-- Switch opposing chevrons -->
+  <path d="M164 334 H336 M304 304 L340 334 L304 364" fill="none" stroke="#99F6E4" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M348 394 H176 M208 364 L172 394 L208 424" fill="none" stroke="#F0FDFA" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
