@@ -365,7 +365,7 @@ pub fn split_command_line(input: &str) -> Vec<String> {
     parts
 }
 
-/// Launches Antigravity cleanly detached from Antigravity Switcher.
+/// Launches Antigravity cleanly detached from Antigravity Switcher without leaving zombies.
 pub fn launch_antigravity(launch_command: &str) -> Result<()> {
     let parts = split_command_line(launch_command.trim());
     let Some(program_raw) = parts.first() else {
@@ -373,30 +373,51 @@ pub fn launch_antigravity(launch_command: &str) -> Result<()> {
     };
 
     let program = expand_tilde(program_raw);
-    let mut cmd = Command::new(&program);
-    if parts.len() > 1 {
-        cmd.args(&parts[1..]);
-    }
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // Double-detach through sh: `sh` exits immediately and is reaped by `.status()`,
+        // while the launched Antigravity process is reparented to init/systemd with zero zombies.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("\"$@\" </dev/null >/dev/null 2>&1 &")
+            .arg("_")
+            .arg(&program);
+        if parts.len() > 1 {
+            cmd.args(&parts[1..]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
                 Ok(())
             });
         }
+        let status = cmd
+            .status()
+            .with_context(|| format!("Failed to launch Antigravity via `{}`", launch_command.trim()))?;
+        if !status.success() {
+            bail!("Launch helper exited with status {status} for `{}`", launch_command.trim());
+        }
+        return Ok(());
     }
 
-    cmd.spawn()
-        .with_context(|| format!("Failed to launch Antigravity via `{}`", launch_command.trim()))?;
-
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let mut cmd = Command::new(&program);
+        if parts.len() > 1 {
+            cmd.args(&parts[1..]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .with_context(|| format!("Failed to launch Antigravity via `{}`", launch_command.trim()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

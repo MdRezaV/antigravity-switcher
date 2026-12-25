@@ -7,6 +7,7 @@ use chrono::Utc;
 use crate::auth_file::{
     atomic_write_private, ensure_private_dir, expand_tilde, file_modified_utc, parse_auth_bytes,
     remove_if_exists, update_app_storage_login_hint, AUTH_FILENAME, SCOPE_FILENAME,
+    UNIFIED_AUTH_FILENAME, UNIFIED_SESSION_FILENAME,
 };
 use crate::models::{
     AppSnapshot, BackupBundle, BackupProfileEntry, CreateProfileMode, LiveAuthStatus,
@@ -50,11 +51,11 @@ impl ProfileStore {
             // First launch: if the user is already signed in to Antigravity,
             // safely capture their current session as the initial active profile
             // so switching away can never lose it.
-            let live_path = store.auth_file_path();
-            if live_path.exists() {
+            if let Some(live_path) = store.effective_live_auth_path() {
                 if let Ok(bytes) = fs::read(&live_path) {
                     if !bytes.is_empty() {
                         let meta = parse_auth_bytes(&bytes);
+                        let filename = store.live_auth_filename(&live_path);
                         let initial_name = meta
                             .email
                             .as_deref()
@@ -66,6 +67,7 @@ impl ProfileStore {
                             initial_name,
                             "Captured on first launch".to_string(),
                             Some(&bytes),
+                            Some(&filename),
                             store.read_live_scope_bytes().as_deref(),
                         ) {
                             store.data.active_profile_id = Some(profile.id);
@@ -97,12 +99,95 @@ impl ProfileStore {
         expand_tilde(&self.data.settings.app_storage_path)
     }
 
+    fn auth_dir(&self) -> PathBuf {
+        self.auth_file_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn unified_auth_path(&self) -> PathBuf {
+        self.auth_dir().join(UNIFIED_AUTH_FILENAME)
+    }
+
+    fn unified_session_path(&self) -> PathBuf {
+        self.auth_dir().join(UNIFIED_SESSION_FILENAME)
+    }
+
+    fn legacy_auth_path(&self) -> PathBuf {
+        self.auth_dir().join(AUTH_FILENAME)
+    }
+
+    fn all_live_auth_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![
+            self.unified_auth_path(),
+            self.unified_session_path(),
+            self.legacy_auth_path(),
+        ];
+        let configured = self.auth_file_path();
+        if !paths.contains(&configured) {
+            paths.push(configured);
+        }
+        paths
+    }
+
+    /// Returns the active live auth file, preferring the newer unified format
+    /// (`jetski-standalone-oauth-token-unified`) when both exist.
+    fn effective_live_auth_path(&self) -> Option<PathBuf> {
+        let candidates = [
+            self.unified_auth_path(),
+            self.auth_file_path(),
+            self.legacy_auth_path(),
+        ];
+        for path in candidates {
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() && meta.len() > 0 {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    fn live_auth_filename(&self, path: &Path) -> String {
+        if path.file_name().and_then(|n| n.to_str()) == Some(UNIFIED_AUTH_FILENAME) {
+            UNIFIED_AUTH_FILENAME.to_string()
+        } else {
+            AUTH_FILENAME.to_string()
+        }
+    }
+
+    fn detect_auth_filename_from_bytes(bytes: &[u8], hint_path: &Path) -> String {
+        if hint_path.file_name().and_then(|n| n.to_str()) == Some(UNIFIED_AUTH_FILENAME) {
+            return UNIFIED_AUTH_FILENAME.to_string();
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            if val.get("unified").is_some() {
+                return UNIFIED_AUTH_FILENAME.to_string();
+            }
+        }
+        AUTH_FILENAME.to_string()
+    }
+
     fn profile_dir(&self, id: &str) -> PathBuf {
         self.config_dir.join("profiles").join(id)
     }
 
-    fn profile_auth_path(&self, id: &str) -> PathBuf {
+    fn profile_unified_auth_path(&self, id: &str) -> PathBuf {
+        self.profile_dir(id).join(UNIFIED_AUTH_FILENAME)
+    }
+
+    fn profile_legacy_auth_path(&self, id: &str) -> PathBuf {
         self.profile_dir(id).join(AUTH_FILENAME)
+    }
+
+    fn profile_auth_path(&self, id: &str) -> PathBuf {
+        let unified = self.profile_unified_auth_path(id);
+        if unified.exists() {
+            unified
+        } else {
+            self.profile_legacy_auth_path(id)
+        }
     }
 
     fn profile_scope_path(&self, id: &str) -> PathBuf {
@@ -132,8 +217,8 @@ impl ProfileStore {
     fn reconcile_profile_files(&mut self) -> Result<()> {
         let mut changed = false;
         for profile in &mut self.data.profiles {
-            let auth_path = self.config_dir.join("profiles").join(&profile.id).join(AUTH_FILENAME);
-            let exists = auth_path.exists();
+            let dir = self.config_dir.join("profiles").join(&profile.id);
+            let exists = dir.join(UNIFIED_AUTH_FILENAME).exists() || dir.join(AUTH_FILENAME).exists();
             if profile.has_auth && !exists {
                 profile.has_auth = false;
                 profile.auth_sha256 = None;
@@ -153,7 +238,25 @@ impl ProfileStore {
     }
 
     pub fn inspect_live_auth(&self) -> LiveAuthStatus {
-        let live_path = self.auth_file_path();
+        let Some(live_path) = self.effective_live_auth_path() else {
+            let default_path = self.auth_file_path();
+            let active_is_empty = self
+                .active_profile()
+                .map(|p| !p.has_auth)
+                .unwrap_or(false);
+            return LiveAuthStatus {
+                exists: false,
+                path: default_path.to_string_lossy().into_owned(),
+                email: None,
+                auth_method: None,
+                token_expiry: None,
+                sha256: None,
+                modified_at: None,
+                synced_with_active: active_is_empty,
+                email_mismatch: false,
+                matches_profile_id: None,
+            };
+        };
         let path_str = live_path.to_string_lossy().into_owned();
 
         let Ok(bytes) = fs::read(&live_path) else {
@@ -243,8 +346,7 @@ impl ProfileStore {
             });
         };
 
-        let live_path = self.auth_file_path();
-        if !live_path.exists() {
+        let Some(live_path) = self.effective_live_auth_path() else {
             return Ok(SyncOutcome {
                 changed: false,
                 synced_profile_id: Some(active_id),
@@ -252,7 +354,7 @@ impl ProfileStore {
                 email_mismatch: false,
                 message: None,
             });
-        }
+        };
 
         let bytes = fs::read(&live_path)
             .with_context(|| format!("Failed to read live auth file: {}", live_path.display()))?;
@@ -266,6 +368,7 @@ impl ProfileStore {
             });
         }
 
+        let auth_filename = self.live_auth_filename(&live_path);
         let meta = parse_auth_bytes(&bytes);
         let scope_bytes = self.read_live_scope_bytes();
 
@@ -321,7 +424,7 @@ impl ProfileStore {
             }
         }
 
-        self.write_profile_files(&active_id, &bytes, scope_bytes.as_deref())?;
+        self.write_profile_files(&active_id, &auth_filename, &bytes, scope_bytes.as_deref())?;
         let now = Utc::now();
         let profile = &mut self.data.profiles[idx];
         profile.has_auth = true;
@@ -356,13 +459,12 @@ impl ProfileStore {
         let Some(active_id) = self.data.active_profile_id.clone() else {
             bail!("No active profile selected.");
         };
-        let live_path = self.auth_file_path();
-        if !live_path.exists() {
+        let Some(live_path) = self.effective_live_auth_path() else {
             bail!(
-                "No live auth file found at {}. Sign in to Antigravity first.",
-                live_path.display()
+                "No live auth file found in {}. Sign in to Antigravity first.",
+                self.auth_dir().display()
             );
-        }
+        };
 
         let bytes = fs::read(&live_path)
             .with_context(|| format!("Failed to read {}", live_path.display()))?;
@@ -370,9 +472,10 @@ impl ProfileStore {
             bail!("Live auth file is empty.");
         }
 
+        let auth_filename = self.live_auth_filename(&live_path);
         let meta = parse_auth_bytes(&bytes);
         let scope_bytes = self.read_live_scope_bytes();
-        self.write_profile_files(&active_id, &bytes, scope_bytes.as_deref())?;
+        self.write_profile_files(&active_id, &auth_filename, &bytes, scope_bytes.as_deref())?;
 
         let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == active_id) else {
             bail!("Active profile not found.");
@@ -399,12 +502,19 @@ impl ProfileStore {
     fn write_profile_files(
         &self,
         profile_id: &str,
+        auth_filename: &str,
         auth_bytes: &[u8],
         scope_bytes: Option<&[u8]>,
     ) -> Result<()> {
         let dir = self.profile_dir(profile_id);
         ensure_private_dir(&dir)?;
-        atomic_write_private(&dir.join(AUTH_FILENAME), auth_bytes)?;
+        // Keep only one auth variant per profile so unified/legacy can never collide.
+        if auth_filename == UNIFIED_AUTH_FILENAME {
+            let _ = remove_if_exists(&dir.join(AUTH_FILENAME));
+        } else {
+            let _ = remove_if_exists(&dir.join(UNIFIED_AUTH_FILENAME));
+        }
+        atomic_write_private(&dir.join(auth_filename), auth_bytes)?;
         if let Some(scope) = scope_bytes {
             atomic_write_private(&dir.join(SCOPE_FILENAME), scope)?;
         }
@@ -416,6 +526,7 @@ impl ProfileStore {
         name: String,
         note: String,
         auth_bytes: Option<&[u8]>,
+        auth_filename: Option<&str>,
         scope_bytes: Option<&[u8]>,
     ) -> Result<Profile> {
         let trimmed_name = name.trim().to_string();
@@ -436,7 +547,8 @@ impl ProfileStore {
 
         let profile = if let Some(bytes) = auth_bytes {
             let meta = parse_auth_bytes(bytes);
-            self.write_profile_files(&id, bytes, scope_bytes)?;
+            let filename = auth_filename.unwrap_or(AUTH_FILENAME);
+            self.write_profile_files(&id, filename, bytes, scope_bytes)?;
             Profile {
                 id,
                 name: trimmed_name,
@@ -479,22 +591,22 @@ impl ProfileStore {
         mode: CreateProfileMode,
     ) -> Result<Profile> {
         match mode {
-            CreateProfileMode::Empty => self.create_profile_from_bytes(name, note, None, None),
+            CreateProfileMode::Empty => self.create_profile_from_bytes(name, note, None, None, None),
             CreateProfileMode::CaptureLive => {
-                let live_path = self.auth_file_path();
-                if !live_path.exists() {
+                let Some(live_path) = self.effective_live_auth_path() else {
                     bail!(
-                        "No live auth file found at {}. Sign in to Antigravity first or create an empty profile.",
-                        live_path.display()
+                        "No live auth file found in {}. Sign in to Antigravity first or create an empty profile.",
+                        self.auth_dir().display()
                     );
-                }
+                };
                 let bytes = fs::read(&live_path)
                     .with_context(|| format!("Failed to read {}", live_path.display()))?;
                 if bytes.is_empty() {
                     bail!("Live auth file is empty.");
                 }
+                let filename = self.live_auth_filename(&live_path);
                 let scope = self.read_live_scope_bytes();
-                self.create_profile_from_bytes(name, note, Some(&bytes), scope.as_deref())
+                self.create_profile_from_bytes(name, note, Some(&bytes), Some(&filename), scope.as_deref())
             }
             CreateProfileMode::ImportFile { path } => {
                 let src = expand_tilde(&path);
@@ -510,7 +622,8 @@ impl ProfileStore {
                         src.display()
                     )
                 })?;
-                self.create_profile_from_bytes(name, note, Some(&bytes), None)
+                let filename = Self::detect_auth_filename_from_bytes(&bytes, &src);
+                self.create_profile_from_bytes(name, note, Some(&bytes), Some(&filename), None)
             }
         }
     }
@@ -547,8 +660,9 @@ impl ProfileStore {
         serde_json::from_slice::<serde_json::Value>(&bytes)
             .with_context(|| format!("{} is not a valid JSON auth file.", src.display()))?;
 
+        let filename = Self::detect_auth_filename_from_bytes(&bytes, &src);
         let meta = parse_auth_bytes(&bytes);
-        self.write_profile_files(id, &bytes, None)?;
+        self.write_profile_files(id, &filename, &bytes, None)?;
 
         let Some(profile) = self.data.profiles.iter_mut().find(|p| p.id == id) else {
             bail!("Profile not found.");
@@ -574,7 +688,8 @@ impl ProfileStore {
             bail!("Profile not found.");
         };
 
-        let _ = remove_if_exists(&self.profile_auth_path(id));
+        let _ = remove_if_exists(&self.profile_unified_auth_path(id));
+        let _ = remove_if_exists(&self.profile_legacy_auth_path(id));
         let _ = remove_if_exists(&self.profile_scope_path(id));
 
         let profile = &mut self.data.profiles[idx];
@@ -614,10 +729,9 @@ impl ProfileStore {
     }
 
     fn backup_live_auth(&self) -> Result<Option<String>> {
-        let live_path = self.auth_file_path();
-        if !live_path.exists() {
+        let Some(live_path) = self.effective_live_auth_path() else {
             return Ok(None);
-        }
+        };
         let bytes = fs::read(&live_path)?;
         if bytes.is_empty() {
             return Ok(None);
@@ -650,8 +764,15 @@ impl ProfileStore {
         Ok(Some(backup_path.to_string_lossy().into_owned()))
     }
 
+    fn clear_all_live_auth_tokens(&self) -> Result<()> {
+        for path in self.all_live_auth_paths() {
+            remove_if_exists(&path)?;
+        }
+        Ok(())
+    }
+
     fn clear_live_auth_files(&self) -> Result<()> {
-        remove_if_exists(&self.auth_file_path())?;
+        self.clear_all_live_auth_tokens()?;
         if self.data.settings.clean_companion_state {
             remove_if_exists(&self.credential_scope_path())?;
             let _ = update_app_storage_login_hint(&self.app_storage_path(), None);
@@ -661,8 +782,9 @@ impl ProfileStore {
 
     /// Switches Antigravity's live auth file to the target profile.
     /// - Syncs the previous active profile first (or creates a safety backup if unlinked/mismatched).
+    /// - Removes ALL live auth variants (legacy, unified, unified-session) so one can never shadow another.
     /// - If target has saved auth: atomically installs it.
-    /// - If target is empty (new profile): removes the live auth file + companion hints so
+    /// - If target is empty (new profile): removes companion login hints too so
     ///   Antigravity starts with NO account signed in.
     pub fn switch_profile(&mut self, target_id: &str) -> Result<SwitchInternalOutcome> {
         if !self.data.profiles.iter().any(|p| p.id == target_id) {
@@ -672,13 +794,13 @@ impl ProfileStore {
         let mut backup_created = None;
 
         // 1. Preserve current live auth before switching.
-        let live_path = self.auth_file_path();
+        let maybe_live = self.effective_live_auth_path();
         if self.data.active_profile_id.is_some() {
             let sync = self.sync_active_from_live()?;
-            if sync.email_mismatch && live_path.exists() {
+            if sync.email_mismatch && self.effective_live_auth_path().is_some() {
                 backup_created = self.backup_live_auth()?;
             }
-        } else if live_path.exists() {
+        } else if let Some(live_path) = maybe_live {
             // Live file isn't tracked by any profile yet; back it up so nothing can be lost.
             let live_bytes = fs::read(&live_path).ok();
             let already_saved = live_bytes.as_deref().map(parse_auth_bytes).map(|meta| {
@@ -709,7 +831,18 @@ impl ProfileStore {
                     target.name
                 )
             })?;
-            atomic_write_private(&self.auth_file_path(), &auth_bytes)?;
+            let dest_path = if target_auth_file.file_name().and_then(|n| n.to_str())
+                == Some(UNIFIED_AUTH_FILENAME)
+            {
+                self.unified_auth_path()
+            } else {
+                self.legacy_auth_path()
+            };
+
+            // Remove all live auth variants first so a leftover unified token
+            // can never shadow a legacy token (or vice versa).
+            self.clear_all_live_auth_tokens()?;
+            atomic_write_private(&dest_path, &auth_bytes)?;
 
             if self.data.settings.clean_companion_state {
                 let stored_scope = self.profile_scope_path(target_id);
@@ -822,11 +955,15 @@ impl ProfileStore {
             }
 
             let auth_bytes = entry.auth_json_raw.as_deref().map(str::as_bytes);
+            let detected_filename = auth_bytes.map(|b| {
+                Self::detect_auth_filename_from_bytes(b, Path::new(AUTH_FILENAME))
+            });
             let scope_bytes = entry.credential_scope_raw.as_deref().map(str::as_bytes);
             self.create_profile_from_bytes(
                 candidate,
                 entry.profile.note,
                 auth_bytes,
+                detected_filename.as_deref(),
                 scope_bytes,
             )?;
             imported += 1;
@@ -1070,5 +1207,67 @@ mod tests {
         store.switch_profile(&p_id).unwrap();
         let live_mode = fs::metadata(&live_auth).unwrap().permissions().mode() & 0o777;
         assert_eq!(live_mode, 0o600);
+    }
+
+    #[test]
+    fn switches_between_legacy_and_unified_auth_files_without_shadowing() {
+        let tmp = TempDir::new().unwrap();
+        let settings = make_settings(tmp.path());
+        let gemini_dir = PathBuf::from(&settings.auth_file_path)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let legacy_path = gemini_dir.join(AUTH_FILENAME);
+        let unified_path = gemini_dir.join(UNIFIED_AUTH_FILENAME);
+        let session_path = gemini_dir.join(UNIFIED_SESSION_FILENAME);
+
+        // Start with legacy token (account A).
+        atomic_write_private(&legacy_path, sample_token("legacy@example.com", "tok-leg").as_bytes())
+            .unwrap();
+        let mut store =
+            ProfileStore::load_or_init(tmp.path().join("switcher"), settings).unwrap();
+        let legacy_id = store.data().profiles[0].id.clone();
+
+        // Create empty profile B and switch to it.
+        let unified_profile = store
+            .create_profile("Unified".into(), "".into(), CreateProfileMode::Empty)
+            .unwrap();
+        store.switch_profile(&unified_profile.id).unwrap();
+        assert!(!legacy_path.exists());
+        assert!(!unified_path.exists());
+
+        // Antigravity signs into account B using the NEW unified token + session marker.
+        let unified_json = serde_json::json!({
+            "token": {
+                "access_token": "tok-uni",
+                "token_type": "Bearer",
+                "refresh_token": "refresh-uni",
+                "expiry": "2026-12-26T05:00:00Z"
+            },
+            "auth_method": "consumer",
+            "unified": {},
+            "id_token_email": "unified@example.com",
+            "writer_id": "writer-uni"
+        })
+        .to_string();
+        atomic_write_private(&unified_path, unified_json.as_bytes()).unwrap();
+        atomic_write_private(&session_path, b"").unwrap();
+
+        // Auto-sync detects and saves the unified token to profile B.
+        let sync = store.sync_active_from_live().unwrap();
+        assert!(sync.changed);
+        assert_eq!(sync.email.as_deref(), Some("unified@example.com"));
+        assert!(store.profile_unified_auth_path(&unified_profile.id).exists());
+
+        // Switch back to legacy profile A -> unified token & session marker MUST be cleared!
+        store.switch_profile(&legacy_id).unwrap();
+        assert!(!unified_path.exists(), "unified token must not shadow legacy profile");
+        assert!(!session_path.exists(), "unified session marker must be cleared");
+        assert!(fs::read_to_string(&legacy_path).unwrap().contains("legacy@example.com"));
+
+        // Switch forward to unified profile B -> legacy token MUST be cleared, unified restored!
+        store.switch_profile(&unified_profile.id).unwrap();
+        assert!(!legacy_path.exists(), "legacy token must not coexist with unified profile");
+        assert!(fs::read_to_string(&unified_path).unwrap().contains("unified@example.com"));
     }
 }

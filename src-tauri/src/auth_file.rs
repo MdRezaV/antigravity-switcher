@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use crate::models::{CloseBehavior, ReopenBehavior, Settings, ThemeMode};
 
 pub const AUTH_FILENAME: &str = "jetski-standalone-oauth-token";
+pub const UNIFIED_AUTH_FILENAME: &str = "jetski-standalone-oauth-token-unified";
+pub const UNIFIED_SESSION_FILENAME: &str = "jetski-standalone-oauth-token-unified-session";
 pub const SCOPE_FILENAME: &str = "credential-user-scope";
 
 #[derive(Debug, Clone, Default)]
@@ -228,11 +230,16 @@ pub fn default_config_dir() -> Result<PathBuf> {
 pub fn detect_default_settings() -> Settings {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
-    let auth_file_path = home
-        .join(".gemini")
-        .join(AUTH_FILENAME)
-        .to_string_lossy()
-        .into_owned();
+    let gemini_dir = home.join(".gemini");
+    let unified_path = gemini_dir.join(UNIFIED_AUTH_FILENAME);
+    let legacy_path = gemini_dir.join(AUTH_FILENAME);
+    let auth_file_path = if unified_path.exists() {
+        unified_path
+    } else {
+        legacy_path
+    }
+    .to_string_lossy()
+    .into_owned();
 
     #[cfg(target_os = "macos")]
     let (credential_scope_path, app_storage_path, launch_command) = {
